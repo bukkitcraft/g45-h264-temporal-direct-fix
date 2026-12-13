@@ -1,0 +1,61 @@
+--- a/src/i965_avc_bsd.c
++++ b/src/i965_avc_bsd.c
+@@ -33,6 +33,26 @@
+ #include "i965_defines.h"
+ #include "i965_drv_video.h"
+ #include "i965_avc_bsd.h"
++#include <stdlib.h>
++
++/*
++ * GM45 workaround: the BSD unit never finishes a B slice that uses temporal direct
++ * prediction (direct_spatial_mv_pred_flag == 0), the ring hangs and the GPU gets reset
++ * (several seconds of frozen picture). YouTube's x264 streams switch to temporal direct
++ * on a share of their B frames. Decode those slices as spatial direct instead: the output
++ * is bit-exact for most frames and slightly off (direct/skip macroblocks only) for the rest.
++ * Set G45_EXACT_TEMPORAL=1 to get the old behaviour back (for debugging).
++ */
++static int
++g45_force_spatial_direct(void)
++{
++    static int v = -1;
++
++    if (v < 0)
++        v = getenv("G45_EXACT_TEMPORAL") == NULL;
++    return v;
++}
++
+ #include "i965_media_h264.h"
+ #include "i965_media.h"
+ #include "i965_decoder_utils.h"
+@@ -596,7 +616,7 @@
+                       (slice_param->luma_log2_weight_denom << 0));
+         OUT_BCS_BATCH(batch,
+                       (weighted_pred_idc << 30) |
+-                      (slice_param->direct_spatial_mv_pred_flag << 29) |
++                      ((slice_param->direct_spatial_mv_pred_flag || g45_force_spatial_direct()) << 29) |
+                       (slice_param->disable_deblocking_filter_idc << 27) |
+                       (slice_param->cabac_init_idc << 24) |
+                       ((pic_param->pic_init_qp_minus26 + 26 + slice_param->slice_qp_delta) << 16) |
+@@ -947,6 +967,22 @@
+         }
+     }
+ 
++    /*
++     * Optional speed-up (G45_SKIP_NONREF_ILDB=1, off by default): the in-loop deblocking
++     * filter runs on the render engine and is the bottleneck on GM45. Non-reference
++     * pictures are never used for prediction, so skipping it for them cannot drift.
++     */
++    if (i965_h264_context->enable_avc_ildb &&
++        !pic_param->pic_fields.bits.reference_pic_flag &&
++        getenv("G45_SKIP_NONREF_ILDB")) {
++        i965_h264_context->enable_avc_ildb = 0;
++        for (j = 0; j < decode_state->num_slice_params; j++) {
++            slice_param = (VASliceParameterBufferH264 *)decode_state->slice_params[j]->buffer;
++            for (i = 0; i < decode_state->slice_params[j]->num_elements; i++, slice_param++)
++                slice_param->disable_deblocking_filter_idc = 1;
++        }
++    }
++
+     intel_batchbuffer_start_atomic_bcs(batch, 0x1000);
+ 
+     i965_avc_bsd_img_state(ctx, decode_state, i965_h264_context);
